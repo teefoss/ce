@@ -28,8 +28,8 @@ CeRegexResult_t ce_regex_match(CeRegex_t regex_handle,
      regex_t* regex = (regex_t*)(regex_handle);
      // TODO: Check that handle is valid.
      CeRegexResult_t result = {};
-     const size_t match_count = 1;
-     regmatch_t matches[match_count];
+     regmatch_t matches[1];
+     const size_t match_count = sizeof(matches) / sizeof(matches[0]);
      int rc = regexec(regex, string, match_count, matches, 0);
      if(rc == 0){
           result.match_start = matches[0].rm_so;

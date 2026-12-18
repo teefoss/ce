@@ -13,6 +13,7 @@ ifeq ($(UNAME_S),Linux)
 	GUI_INCFLAGS := -I/usr/include/SDL2
 endif
 ifeq ($(UNAME_S),Darwin)
+	CONFIG_LDFLAGS := -undefined dynamic_lookup
 	TERM_LDFLAGS += -lncurses -pthread
 	GUI_LDFLAGS += -pthread
 	GUI_INCFLAGS := -I/opt/homebrew/include/SDL2
@@ -26,13 +27,21 @@ BUILD_DIR ?= build
 TERM_OBJDIR ?= $(BUILD_DIR)/term
 GUI_OBJDIR ?= $(BUILD_DIR)/gui
 
-.PHONY: term gui clean install
+.PHONY: term gui config clean install
 
 TERM_EXE := ce_term
 GUI_EXE := ce_gui
 
 term: $(TERM_EXE)
 gui: $(GUI_EXE)
+
+CONFIG_SOS := $(patsubst %.c,%.so,$(wildcard config/*.c))
+config: $(CONFIG_SOS)
+
+# Configs are loaded with dlopen and call back into the ce executable, which
+# exports its symbols with -rdynamic.
+config/%.so: config/%.c $(CHDRS)
+	$(CC) $(CFLAGS) -fPIC -shared $< -o $@ $(CONFIG_LDFLAGS)
 
 TEST_CSRCS := $(wildcard test_*.c)
 TESTS := $(patsubst %.c,%,$(TEST_CSRCS))
@@ -72,5 +81,5 @@ test_ce_json: test_ce_json.c $(TERM_OBJDIR)/ce_json.o
 	./$@
 
 clean:
-	rm -f $(TERM_EXE) $(GUI_EXE) $(TESTS) ce_test.log valgrind.out
+	rm -f $(TERM_EXE) $(GUI_EXE) $(TESTS) $(CONFIG_SOS) ce_test.log valgrind.out
 	rm -rf $(TERM_OBJDIR) $(GUI_OBJDIR)

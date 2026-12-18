@@ -1453,8 +1453,8 @@ CeCommandStatus_t command_font_adjust_size(CeCommand_t* command, void* user_data
          return CE_COMMAND_FAILURE;
      }
 
-     int calculated_terminal_width = gui->window_width / (gui->font_point_size / 2);
-     int calculated_terminal_height = gui->window_height / (gui->font_point_size + gui->font_line_separation);
+     int calculated_terminal_width = gui->window_width / (gui->font_char_width);
+     int calculated_terminal_height = gui->window_height / (gui->font_char_height);
      ce_app_update_terminal_view(app, calculated_terminal_width, calculated_terminal_height);
 
      return CE_COMMAND_SUCCESS;

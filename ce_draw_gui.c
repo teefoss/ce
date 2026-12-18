@@ -24,11 +24,11 @@ static SDL_Color color_from_index(CeConfigOptions_t* config_options, int index, 
 }
 
 static int64_t _text_pixel_x(int64_t char_pos, CeGui_t* gui) {
-    return (char_pos * (gui->font_point_size / 2));
+    return (char_pos * (gui->font_char_width));
 }
 
 static int64_t _text_pixel_y(int64_t char_pos, CeGui_t* gui) {
-    return (char_pos * (gui->font_point_size + gui->font_line_separation));
+    return (char_pos * (gui->font_char_height));
 }
 
 static SDL_Rect rect_from_view(CeView_t* view, CeGui_t* gui) {
@@ -441,7 +441,7 @@ static void _draw_view(CeView_t* view, CeGui_t* gui, CeVim_t* vim,
                _draw_text_line(line_buffer, text_pixel_x, text_pixel_y, &text_color, gui);
           }
 
-          text_pixel_y += (gui->font_point_size + gui->font_line_separation);
+          text_pixel_y += (gui->font_char_height);
      }
 
      // If this view doesn't extend to the right side of the window, draw a ui border.
@@ -771,8 +771,9 @@ void ce_draw_gui(struct CeApp_t* app, CeGui_t* gui) {
 }
 
 int gui_load_font(CeGui_t* gui, const char* font_filepath, int font_point_size, int font_line_separation) {
-     if (gui->font == NULL) {
+     if (gui->font != NULL) {
           TTF_CloseFont(gui->font);
+          gui->font = NULL;
      }
 
      ce_log("loading font: %s at size: %d\n", font_filepath, font_point_size);
@@ -784,6 +785,16 @@ int gui_load_font(CeGui_t* gui, const char* font_filepath, int font_point_size, 
          ce_log("TTF_OpenFont() failed: %s\n", TTF_GetError());
          return 1;
      }
+
+     // Size the character grid from the font itself, since monospace fonts
+     // differ in width: Inconsolata is 0.5 em wide, IBM Plex Mono 0.6 em.
+     int advance = 0;
+     if (TTF_GlyphMetrics(gui->font, 'M', NULL, NULL, NULL, NULL, &advance) != 0 ||
+         advance <= 0) {
+         advance = gui->font_point_size / 2;
+     }
+     gui->font_char_width = advance;
+     gui->font_char_height = TTF_FontHeight(gui->font) + gui->font_line_separation;
 
      return 0;
 }

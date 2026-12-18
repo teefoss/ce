@@ -277,8 +277,8 @@ static CePoint_t get_mouse_point(CeGui_t* gui){
     int mouse_x = 0;
     int mouse_y = 0;
     SDL_GetMouseState(&mouse_x, &mouse_y);
-    result.x = mouse_x / (gui->font_point_size / 2);
-    result.y = mouse_y / (gui->font_point_size + gui->font_line_separation);
+    result.x = mouse_x / (gui->font_char_width);
+    result.y = mouse_y / (gui->font_char_height);
     if (result.x < 0){
         result.x = 0;
     }
@@ -1285,7 +1285,7 @@ int main(int argc, char* argv[]){
           define_key("\x7F", KEY_BACKSPACE); // Backspace  (127) (0x7F) ASCII "DEL" Delete
      }
 #elif defined(DISPLAY_GUI)
-     CeGui_t gui;
+     CeGui_t gui = {};
      memset(&gui, 0, sizeof(gui));
 
      {
@@ -1408,8 +1408,8 @@ int main(int argc, char* argv[]){
           getmaxyx(stdscr, terminal_height, terminal_width);
           ce_app_update_terminal_view(&app, terminal_width, terminal_height);
 #elif defined(DISPLAY_GUI)
-          int calculated_terminal_width = gui.window_width / (gui.font_point_size / 2);
-          int calculated_terminal_height = gui.window_height / (gui.font_point_size + gui.font_line_separation);
+          int calculated_terminal_width = gui.window_width / (gui.font_char_width);
+          int calculated_terminal_height = gui.window_height / (gui.font_char_height);
           ce_app_update_terminal_view(&app, calculated_terminal_width, calculated_terminal_height);
 #endif
      }
@@ -1641,8 +1641,8 @@ int main(int argc, char* argv[]){
               SDL_GetWindowSize(gui.window, &gui.window_width, &gui.window_height);
               ce_log("window resized to: %d, %d\n", gui.window_width, gui.window_height);
               gui.window_surface = SDL_GetWindowSurface(gui.window);
-              int calculated_terminal_width = gui.window_width / (gui.font_point_size / 2);
-              int calculated_terminal_height = gui.window_height / (gui.font_point_size + gui.font_line_separation);
+              int calculated_terminal_width = gui.window_width / (gui.font_char_width);
+              int calculated_terminal_height = gui.window_height / (gui.font_char_height);
               ce_app_update_terminal_view(&app, calculated_terminal_width, calculated_terminal_height);
           }
 

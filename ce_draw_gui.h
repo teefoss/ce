@@ -20,6 +20,8 @@ typedef struct{
     int window_height;
     int font_point_size;
     int font_line_separation;
+    int font_char_width;  // In pixels, measured from the loaded font
+    int font_char_height; // In pixels, line height plus separation
 }CeGui_t;
 
 int gui_load_font(CeGui_t* gui, const char* font_filepath, int font_point_size, int font_line_separation);

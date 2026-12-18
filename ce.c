@@ -774,19 +774,22 @@ bool ce_buffer_insert_string(CeBuffer_t* buffer, const char* string, CePoint_t p
      size_t move_count = old_line_count - first_new_line;
      memmove(dst_line, src_line, move_count * sizeof(src_line));
 
+     // point.x counts utf8 characters, find the byte offset it refers to
+     int64_t insert_offset = ce_utf8_iterate_to(buffer->lines[point.y], point.x) - buffer->lines[point.y];
+
      // save the last part of the first line to stick on the end of the multiline string
      char* end_string = NULL;
-     int64_t end_string_len = strlen(buffer->lines[point.y] + point.x);
-     if(end_string_len) end_string = strdup(buffer->lines[point.y] + point.x);
+     int64_t end_string_len = strlen(buffer->lines[point.y] + insert_offset);
+     if(end_string_len) end_string = strdup(buffer->lines[point.y] + insert_offset);
 
      // insert the first line of the string at the point specified
      const char* next_newline = strchr(string, CE_NEWLINE);
      assert(next_newline);
      size_t first_line_len = next_newline - string;
-     size_t new_line_len = point.x + first_line_len;
+     size_t new_line_len = insert_offset + first_line_len;
      buffer->lines[point.y] = realloc(buffer->lines[point.y], new_line_len + 1);
      if(*string != CE_NEWLINE){ // if the first character is a newline, there is no first line of the string
-          memcpy(buffer->lines[point.y] + point.x, string, first_line_len);
+          memcpy(buffer->lines[point.y] + insert_offset, string, first_line_len);
      }
      buffer->lines[point.y][new_line_len] = 0;
 
@@ -928,9 +931,11 @@ bool ce_buffer_remove_string(CeBuffer_t* buffer, CePoint_t point, int64_t length
      if(last_line_offset || do_join){
           char* end_to_join = ce_utf8_iterate_to(buffer->lines[current_line], last_line_offset);
           int64_t join_len = strlen(end_to_join);
-          int64_t new_len = point.x + join_len;
+          // point.x counts utf8 characters, keep the bytes before it
+          int64_t keep_len = first_line_start - buffer->lines[point.y];
+          int64_t new_len = keep_len + join_len;
           buffer->lines[point.y] = realloc(buffer->lines[point.y], new_len + 1);
-          memcpy(buffer->lines[point.y] + point.x, end_to_join, join_len);
+          memcpy(buffer->lines[point.y] + keep_len, end_to_join, join_len);
           buffer->lines[point.y][new_len] = 0;
      }else{
           // if we aren't doing a join, then start with deleting the first line

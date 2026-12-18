@@ -2831,6 +2831,9 @@ bool ce_vim_verb_delete(CeVim_t* vim, const CeVimAction_t* action, CeRange_t mot
      if(ce_point_after(motion_range.end, buffer_end) && motion_range.end.x != 0){
           delete_len = ce_buffer_range_len(view->buffer, motion_range.start, buffer_end);
      }
+     // check against the buffer before the removal: afterwards the buffer is shorter, and a range
+     // ending on the second to last line can look like it ran past the end
+     bool range_includes_final_newline = ce_point_after(motion_range.end, ce_buffer_end_point(view->buffer));
      char* removed_string = ce_buffer_dupe_string(view->buffer, motion_range.start, delete_len);
      if(!ce_buffer_remove_string(view->buffer, motion_range.start, delete_len)){
           free(removed_string);
@@ -2838,7 +2841,7 @@ bool ce_vim_verb_delete(CeVim_t* vim, const CeVimAction_t* action, CeRange_t mot
      }
 
      // do not include the CE_NEWLINE if it is the final newline in the buffer
-     if(ce_point_after(motion_range.end, ce_buffer_end_point(view->buffer))){
+     if(range_includes_final_newline){
           int64_t last_index = ce_utf8_last_index(removed_string);
           if(last_index >= 0 && removed_string[last_index] == CE_NEWLINE){
                removed_string[last_index] = 0;

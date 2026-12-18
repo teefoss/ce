@@ -280,6 +280,40 @@ TEST(buffer_remove_string_across_line){
      EXPECT(strcmp(buffer.lines[0], "01234efghij") == 0);
 }
 
+TEST(buffer_insert_string_newline_after_utf8){
+     CeBuffer_t buffer = {};
+     ce_buffer_load_string(&buffer, "é—x", g_name);
+     EXPECT(ce_buffer_insert_string(&buffer, "\n", (CePoint_t){2, 0}));
+     EXPECT(buffer.line_count == 2);
+     EXPECT(strcmp(buffer.lines[0], "é—") == 0);
+     EXPECT(strcmp(buffer.lines[1], "x") == 0);
+     ce_buffer_free(&buffer);
+}
+
+TEST(buffer_remove_string_across_line_after_utf8){
+     CeBuffer_t buffer = {};
+     ce_buffer_load_string(&buffer, "é—xq\nyyy\nzzz", g_name);
+     EXPECT(ce_buffer_remove_string(&buffer, (CePoint_t){3, 0}, 5));
+     EXPECT(buffer.line_count == 2);
+     EXPECT(strcmp(buffer.lines[0], "é—x") == 0);
+     EXPECT(strcmp(buffer.lines[1], "zzz") == 0);
+     ce_buffer_free(&buffer);
+}
+
+TEST(buffer_undo_join_after_utf8){
+     CeBuffer_t buffer = {};
+     ce_buffer_load_string(&buffer, "ébb\na", g_name);
+     CePoint_t cursor = {3, 0};
+     EXPECT(ce_buffer_remove_string_change(&buffer, (CePoint_t){3, 0}, 1, &cursor, cursor, false));
+     EXPECT(buffer.line_count == 1);
+     EXPECT(strcmp(buffer.lines[0], "ébba") == 0);
+     EXPECT(ce_buffer_undo(&buffer, &cursor));
+     EXPECT(buffer.line_count == 2);
+     EXPECT(strcmp(buffer.lines[0], "ébb") == 0);
+     EXPECT(strcmp(buffer.lines[1], "a") == 0);
+     ce_buffer_free(&buffer);
+}
+
 TEST(buffer_remove_string_join){
      CeBuffer_t buffer = {};
      ce_buffer_load_string(&buffer, g_multiline_string, g_name);

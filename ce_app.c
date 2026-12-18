@@ -2136,6 +2136,77 @@ DWORD WINAPI run_shell_command_output_to_buffer(void* data){
      return 0;
 }
 #else
+// Make shell command output safe to insert into a buffer, which must only hold valid utf8.
+// Valid utf8 is kept, and control characters other than newline become '?'. A byte that isn't
+// part of valid utf8 is read as latin-1 ("extended ascii") if it is a printable latin-1
+// character (0xA0-0xFF), otherwise it becomes '?'. An incomplete utf8 character at the end of
+// the input is left unused, so the next read can complete it, unless at_end is set.
+// out needs room for (in_len * 2) + 1 bytes, since a latin-1 byte takes 2 bytes as utf8.
+// Returns how many bytes of in were used.
+static int64_t sanitize_shell_output(const unsigned char* in, int64_t in_len, bool at_end,
+                                     char* out, int64_t* out_len){
+     int64_t i = 0;
+     int64_t o = 0;
+     while(i < in_len){
+          unsigned char c = in[i];
+          if(c < 0x80){
+               out[o++] = (c < 32 && c != '\n') ? '?' : (char)(c);
+               i++;
+               continue;
+          }
+
+          // how long a utf8 sequence does this lead byte start, and what range must its second byte
+          // be in to rule out overlong encodings, utf16 surrogates and code points past U+10FFFF
+          int64_t sequence_len = 0;
+          unsigned char second_min = 0x80;
+          unsigned char second_max = 0xBF;
+          if(c >= 0xC2 && c <= 0xDF){
+               sequence_len = 2;
+          }else if(c >= 0xE0 && c <= 0xEF){
+               sequence_len = 3;
+               if(c == 0xE0) second_min = 0xA0;
+               if(c == 0xED) second_max = 0x9F;
+          }else if(c >= 0xF0 && c <= 0xF4){
+               sequence_len = 4;
+               if(c == 0xF0) second_min = 0x90;
+               if(c == 0xF4) second_max = 0x8F;
+          }
+
+          // count how many bytes of the sequence are present and valid
+          int64_t valid_len = 0;
+          if(sequence_len){
+               valid_len = 1;
+               while(valid_len < sequence_len && i + valid_len < in_len){
+                    unsigned char b = in[i + valid_len];
+                    unsigned char min = (valid_len == 1) ? second_min : 0x80;
+                    unsigned char max = (valid_len == 1) ? second_max : 0xBF;
+                    if(b < min || b > max) break;
+                    valid_len++;
+               }
+          }
+
+          if(sequence_len && valid_len == sequence_len){
+               memcpy(out + o, in + i, sequence_len);
+               o += sequence_len;
+               i += sequence_len;
+          }else if(sequence_len && i + valid_len == in_len && !at_end){
+               break; // the rest of this character hasn't been read yet
+          }else if(c >= 0xA0){
+               // latin-1 0xA0-0xFF is U+00A0-U+00FF, which is 2 bytes of utf8
+               out[o++] = (char)(0xC0 | (c >> 6));
+               out[o++] = (char)(0x80 | (c & 0x3F));
+               i++;
+          }else{
+               out[o++] = '?';
+               i++;
+          }
+     }
+
+     out[o] = 0;
+     *out_len = o;
+     return i;
+}
+
 static void* run_shell_command_and_output_to_buffer(void* data){
      ShellCommandData_t* shell_command_data = (ShellCommandData_t*)(data);
 
@@ -2155,6 +2226,12 @@ static void* run_shell_command_and_output_to_buffer(void* data){
      snprintf(bytes, BUFSIZ, "pid %d started: '%s'\n\n", subprocess.pid, shell_command_data->command);
      ce_buffer_insert_string(shell_command_data->buffer, bytes, ce_buffer_end_point(shell_command_data->buffer));
 
+     // raw output, and the same output made safe for the buffer. Each raw byte becomes at most 2
+     // bytes of utf8, plus the terminator.
+     unsigned char raw[BUFSIZ];
+     int64_t raw_len = 0;
+     char clean[(BUFSIZ * 2) + 1];
+
      int stdout_fd = fileno(subprocess.stdout_file);
      int flags = fcntl(stdout_fd, F_GETFL, 0);
      fcntl(stdout_fd, F_SETFL, flags | O_NONBLOCK);
@@ -2165,17 +2242,18 @@ static void* run_shell_command_and_output_to_buffer(void* data){
                return NULL;
           }
 
-          int64_t bytes_read = ce_subprocess_read_stdout(&subprocess, bytes, BUFSIZ - 1);
+          // read after any incomplete utf8 character left over from the last read
+          int64_t bytes_read = ce_subprocess_read_stdout(&subprocess, (char*)(raw + raw_len), BUFSIZ - raw_len);
           if(bytes_read > 0){
-               bytes[bytes_read] = 0;
-
-               // sanitize bytes for non-printable characters
-               for(int i = 0; i < bytes_read; i++){
-                   if(bytes[i] < 32 && bytes[i] != '\n') bytes[i] = '?';
-               }
+               raw_len += bytes_read;
+               int64_t clean_len = 0;
+               int64_t used_len = sanitize_shell_output(raw, raw_len, false, clean, &clean_len);
+               memmove(raw, raw + used_len, raw_len - used_len);
+               raw_len -= used_len;
+               if(clean_len == 0) continue; // only part of a character so far
 
                CePoint_t end = ce_buffer_advance_point(shell_command_data->buffer, ce_buffer_end_point(shell_command_data->buffer), 1);
-               ce_buffer_insert_string(shell_command_data->buffer, bytes, end);
+               ce_buffer_insert_string(shell_command_data->buffer, clean, end);
 #if defined(DISPLAY_TERMINAL)
                do{
                     bytes_read = write(g_shell_command_ready_fds[1], "1", 2);
@@ -2196,6 +2274,14 @@ static void* run_shell_command_and_output_to_buffer(void* data){
           }else{
                break;
           }
+     }
+
+     // the output ended partway through a utf8 character, show what's left
+     if(raw_len > 0){
+          int64_t clean_len = 0;
+          sanitize_shell_output(raw, raw_len, true, clean, &clean_len);
+          CePoint_t end = ce_buffer_advance_point(shell_command_data->buffer, ce_buffer_end_point(shell_command_data->buffer), 1);
+          ce_buffer_insert_string(shell_command_data->buffer, clean, end);
      }
 
      if(ferror(subprocess.stdout_file)){

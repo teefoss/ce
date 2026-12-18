@@ -1,5 +1,6 @@
 #include "test.h"
 #include "ce.h"
+#include "ce_output_queue.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -312,6 +313,54 @@ TEST(buffer_undo_join_after_utf8){
      EXPECT(strcmp(buffer.lines[0], "ébb") == 0);
      EXPECT(strcmp(buffer.lines[1], "a") == 0);
      ce_buffer_free(&buffer);
+}
+
+TEST(output_sanitize_keeps_utf8_and_reads_latin1){
+     char out[64];
+     int64_t out_len = 0;
+     const char* in = "caf\xc3\xa9 \xe2\x80\x94 caf\xe9\x01\n";
+     int64_t used = ce_output_sanitize((const unsigned char*)(in), strlen(in), true, out, &out_len);
+     EXPECT(used == (int64_t)(strlen(in)));
+     EXPECT(strcmp(out, "caf\xc3\xa9 \xe2\x80\x94 caf\xc3\xa9?\n") == 0);
+}
+
+TEST(output_sanitize_holds_back_partial_character){
+     char out[64];
+     int64_t out_len = 0;
+     const char* in = "x\xe2\x80";
+     EXPECT(ce_output_sanitize((const unsigned char*)(in), 3, false, out, &out_len) == 1);
+     EXPECT(strcmp(out, "x") == 0);
+}
+
+TEST(output_queue_joins_character_split_across_pushes){
+     CeOutputQueue_t queue;
+     EXPECT(ce_output_queue_init(&queue));
+     ce_output_queue_push_output(&queue, "a\xe2", 2);
+     ce_output_queue_push_output(&queue, "\x80", 1);
+     ce_output_queue_push_output(&queue, "\x94" "b", 2);
+     bool finished = true;
+     char* text = ce_output_queue_take(&queue, &finished);
+     EXPECT(text && strcmp(text, "a\xe2\x80\x94" "b") == 0);
+     EXPECT(!finished);
+     free(text);
+     EXPECT(ce_output_queue_take(&queue, NULL) == NULL);
+     ce_output_queue_free(&queue);
+}
+
+TEST(output_queue_finish_flushes_partial_character){
+     CeOutputQueue_t queue;
+     EXPECT(ce_output_queue_init(&queue));
+     ce_output_queue_push_output(&queue, "end \xe2\x80", 6);
+     ce_output_queue_finish(&queue);
+     bool finished = false;
+     char* text = ce_output_queue_take(&queue, &finished);
+     // the unfinished character's bytes are read as latin-1 'â' and an unprintable '?'
+     EXPECT(text && strcmp(text, "end \xc3\xa2?") == 0);
+     EXPECT(finished);
+     free(text);
+     ce_output_queue_reset(&queue);
+     EXPECT(!ce_output_queue_is_finished(&queue));
+     ce_output_queue_free(&queue);
 }
 
 TEST(buffer_remove_string_join){

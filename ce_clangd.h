@@ -41,6 +41,7 @@
 #include "ce_subprocess.h"
 #include "ce_json.h"
 #include "ce.h"
+#include "ce_output_queue.h"
 
 #if defined(PLATFORM_WINDOWS)
 	#include <handleapi.h>
@@ -94,9 +95,11 @@ typedef struct{
      pthread_t thread;
 #endif
      CeSubprocess_t proc;
-     // Buffer for stdout that user can inspect.
+     // Buffer for stdout that user can inspect. Only the main thread touches it: the output thread
+     // pushes clangd's output to the queue, and the main thread moves it into the buffer.
      // TODO: Can this grow too big ?
      CeBuffer_t* buffer;
+     CeOutputQueue_t output;
      int64_t current_request_id;
      CeClangDResponseQueue_t response_queue;
      CeClangDRequestLookup_t request_lookup;

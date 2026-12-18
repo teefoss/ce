@@ -72,8 +72,8 @@ $(GUI_EXE): $(GUI_COBJS)
 
 test: $(TESTS)
 
-test_ce: test_ce.c $(TERM_OBJDIR)/ce.o $(TERM_OBJDIR)/ce_regex_linux.o
-	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS)
+test_ce: test_ce.c $(TERM_OBJDIR)/ce.o $(TERM_OBJDIR)/ce_output_queue.o $(TERM_OBJDIR)/ce_regex_linux.o
+	$(CC) $(CFLAGS) $^ -o $@ $(LDFLAGS) -pthread
 	./$@
 
 test_ce_json: test_ce_json.c $(TERM_OBJDIR)/ce_json.o

@@ -1,5 +1,6 @@
 #include "ce.h"
 #include "ce_key_defines.h"
+#include "ce_output_queue.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,8 @@
 
 FILE* g_ce_log = NULL;
 CeBuffer_t* g_ce_log_buffer = NULL;
+// text logged by any thread, waiting for the main thread to put it in g_ce_log_buffer
+static CeOutputQueue_t g_ce_log_queue;
 
 static void ce_buffer_change_node_free(CeBufferChangeNode_t** head){
      CeBufferChangeNode_t* itr = *head;
@@ -35,6 +38,11 @@ static void ce_buffer_change_node_free(CeBufferChangeNode_t** head){
 }
 
 bool ce_log_init(const char* filename){
+     if(!ce_output_queue_init(&g_ce_log_queue)){
+          fprintf(stderr, "error: unable to create ce log queue\n");
+          return false;
+     }
+
      g_ce_log = fopen(filename, "wa");
      if(!g_ce_log){
           fprintf(stderr, "error: unable to create ce log: fopen(\"%s\", \"wa\") failed: '%s'\n", filename, strerror(errno));
@@ -73,23 +81,30 @@ bool ce_log_init(const char* filename){
      return true;
 }
 
-char g_log_string[BUFSIZ];
-
 void ce_log(const char* fmt, ...){
+     char string[BUFSIZ];
      va_list args;
      va_start(args, fmt);
-     size_t string_len = vsnprintf(g_log_string, BUFSIZ, fmt, args);
+     int string_len = vsnprintf(string, BUFSIZ, fmt, args);
      va_end(args);
+     if(string_len < 0) return;
+     if(string_len >= BUFSIZ) string_len = BUFSIZ - 1;
 
 #if defined(PLATFORM_WINDOWS)
-     printf("%s", g_log_string);
+     printf("%s", string);
 #else
-     fwrite(g_log_string, string_len, 1, g_ce_log);
+     // stdio locks the FILE, so this is safe from any thread
+     if(g_ce_log) fwrite(string, string_len, 1, g_ce_log);
 #endif
-     CePoint_t end = ce_buffer_end_point(g_ce_log_buffer);
-     g_ce_log_buffer->status = CE_BUFFER_STATUS_NONE;
-     ce_buffer_insert_string(g_ce_log_buffer, g_log_string, end);
-     g_ce_log_buffer->status = CE_BUFFER_STATUS_READONLY;
+     ce_output_queue_push_message(&g_ce_log_queue, string);
+}
+
+void ce_log_flush(void){
+     if(!g_ce_log_buffer) return;
+     char* text = ce_output_queue_take(&g_ce_log_queue, NULL);
+     if(!text) return;
+     ce_buffer_append_output(g_ce_log_buffer, text);
+     free(text);
 }
 
 // NOTE: we expect that if we are downsizing, the lines that will be overwritten are freed prior to calling this func
@@ -823,6 +838,19 @@ bool ce_buffer_insert_string(CeBuffer_t* buffer, const char* string, CePoint_t p
 
      buffer->status = CE_BUFFER_STATUS_MODIFIED;
      return true;
+}
+
+bool ce_buffer_append_output(CeBuffer_t* buffer, const char* string){
+     CePoint_t end = {0, 0};
+     if(buffer->line_count > 0){
+          end.y = buffer->line_count - 1;
+          end.x = ce_utf8_strlen(buffer->lines[end.y]);
+     }
+
+     buffer->status = CE_BUFFER_STATUS_NONE;
+     bool success = ce_buffer_insert_string(buffer, string, end);
+     buffer->status = CE_BUFFER_STATUS_READONLY;
+     return success;
 }
 
 bool ce_buffer_insert_rune(CeBuffer_t* buffer, CeRune_t rune, CePoint_t point){

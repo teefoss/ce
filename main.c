@@ -28,6 +28,7 @@
 
 #if !defined(PLATFORM_WINDOWS)
     #include <errno.h>
+    #include <fcntl.h>
     #include <unistd.h>
 #endif
 
@@ -886,6 +887,11 @@ int main(int argc, char* argv[]){
 
      // setup signal handler
      signal(SIGINT, handle_sigint);
+#if !defined(PLATFORM_WINDOWS)
+     // writing to a subprocess that has exited (clangd, clang-format) should fail with EPIPE, not
+     // kill ce
+     signal(SIGPIPE, SIG_IGN);
+#endif
 
      // parse args
      for(int i = 1; i < argc; i++){
@@ -1252,7 +1258,10 @@ int main(int argc, char* argv[]){
 
           app.discovered_filepath_count = 0;
           app.shell_command_buffer_should_scroll = false;
-          app.shell_command_thread_should_die = false;
+          if(!ce_output_queue_init(&app.shell_command_output)){
+               printf("Error: failed to create the shell command output queue\n");
+               return 1;
+          }
 #if defined(PLATFORM_WINDOWS)
           app.shell_command_thread = INVALID_HANDLE_VALUE;
           app.shell_command_thread_id = -1;
@@ -1331,6 +1340,17 @@ int main(int argc, char* argv[]){
           TTF_SetFontHinting(gui.font, TTF_HINTING_MONO);
           app.gui = &gui;
      }
+#endif
+
+#if defined(DISPLAY_TERMINAL)
+     // background threads write to this pipe to wake up the main loop, so it has to exist before
+     // any of them start
+     if(pipe(g_shell_command_ready_fds) != 0){
+          printf("Error: failed to create the main loop wake up pipe: %s\n", strerror(errno));
+          return 1;
+     }
+     // a thread must never block on a full pipe: a full pipe already has a wake up waiting
+     fcntl(g_shell_command_ready_fds[1], F_SETFL, fcntl(g_shell_command_ready_fds[1], F_GETFL, 0) | O_NONBLOCK);
 #endif
 
      if (ls_clangd){
@@ -1433,8 +1453,6 @@ int main(int argc, char* argv[]){
      }
 
 #if defined(DISPLAY_TERMINAL)
-     pipe(g_shell_command_ready_fds);
-
      // Draw the terminal before the loop in case we don't get any input immediately.
      ce_draw_term(&app);
 #elif defined(DISPLAY_GUI)
@@ -1671,6 +1689,7 @@ int main(int argc, char* argv[]){
               }
           }
 
+          ce_app_take_thread_output(&app);
           ce_app_handle_clangd_response(&app);
 
           // update refs to view and tab_layout
@@ -1736,6 +1755,13 @@ int main(int argc, char* argv[]){
                          shell_command_layout->view.cursor.x = 0;
                          ce_view_follow_cursor(&shell_command_layout->view, 1, 1, app.config_options.tab_width);
                     }
+
+                    // once the last of the output has been scrolled to, stop following the end, so
+                    // jumping through the output (ctrl+n) can move the cursor
+                    if(app.shell_command_finished){
+                         app.shell_command_buffer_should_scroll = false;
+                         app.shell_command_finished = false;
+                    }
                }
 
                if(ls_clangd){
@@ -1762,6 +1788,9 @@ int main(int argc, char* argv[]){
      }
 
      // cleanup
+     // stop background threads before anything they use is freed
+     ce_app_stop_shell_command(&app);
+
      if(config_filepath){
           app.user_config.free_func(&app);
           user_config_free(&app.user_config);
@@ -1792,6 +1821,7 @@ int main(int argc, char* argv[]){
      ce_app_clear_filepath_cache(&app);
 
      ce_buffer_node_free(&app.buffer_node_head);
+     ce_output_queue_free(&app.shell_command_output);
 
 #if defined(DISPLAY_TERMINAL)
      endwin();

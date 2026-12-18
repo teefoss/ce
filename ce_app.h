@@ -6,6 +6,7 @@
 #include "ce_complete.h"
 #include "ce_layout.h"
 #include "ce_macros.h"
+#include "ce_output_queue.h"
 #include "ce_syntax.h"
 #include "ce_vim.h"
 
@@ -168,12 +169,15 @@ typedef struct CeApp_t{
 #else
      pthread_t shell_command_thread;
 #endif
+     // the rest of the shell command state belongs to the main thread, the thread only uses its queue
+     bool shell_command_thread_running; // started and not joined yet
+     CeOutputQueue_t shell_command_output;
+     bool shell_command_finished; // all of the command's output is in the buffer
 
      int64_t discovered_filepath_count;
      char** discovered_filepaths;
 
      bool shell_command_buffer_should_scroll;
-     bool shell_command_thread_should_die;
 
      void* gui;
 
@@ -296,4 +300,13 @@ bool ce_get_cwd(char* buffer, size_t size);
 CePoint_t ce_paste_clipboard_into_buffer(CeBuffer_t* buffer, CePoint_t point);
 bool ce_set_clipboard_from_buffer(CeBuffer_t* buffer, CePoint_t start, CePoint_t end);
 
+// The terminal main loop polls the read end of this pipe along with stdin, so background threads
+// can wake it up when they have output for it.
 extern int g_shell_command_ready_fds[2];
+
+// Safe to call from any thread: wake the main loop so it takes output from the thread queues.
+void ce_app_wake_main_thread(void);
+// Main thread: move output from background threads into their buffers.
+void ce_app_take_thread_output(CeApp_t* app);
+// Main thread: stop the running shell command, if there is one, and wait for its thread to end.
+void ce_app_stop_shell_command(CeApp_t* app);

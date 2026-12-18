@@ -21,9 +21,12 @@
 #define READ_BLOCK_SIZE (4 * 1024)
 #define MAX_HEADER_SIZE 128
 #define MAX_PRINT_SIZE (1024 * 1024)
+#define CLANGD_EXIT_WAIT_MS 1000 // how long ce_clangd_free() lets clangd exit before killing it
 
+// What the output thread uses. It reads clangd's stdout, and never touches buffers or app state:
+// responses go through response_queue, text to show goes through output.
 typedef struct{
-     CeBuffer_t* buffer;
+     CeOutputQueue_t* output;
      CeSubprocess_t* proc;
      CeClangDResponseQueue_t* response_queue;
 }HandleOutputData_t;
@@ -354,6 +357,11 @@ static CeClangDResponse_t _pop_response(CeClangDResponseQueue_t* queue){
      }
 #endif
      if(queue->size == 0){
+#if defined(PLATFORM_WINDOWS)
+          ReleaseMutex(queue->mutex);
+#else
+          pthread_mutex_unlock(&queue->mutex);
+#endif
           return result;
      }
 
@@ -392,8 +400,11 @@ static void* handle_output_fn(void* user_data)
      char block[READ_BLOCK_SIZE];
      while(true){
           int64_t bytes_read = ce_subprocess_read_stdout(data->proc, block, (READ_BLOCK_SIZE - 1));
-          if(bytes_read <= 0){
+          if(bytes_read == 0) break; // clangd closed its stdout
+          if(bytes_read < 0){
 #if !defined(PLATFORM_WINDOWS)
+               // only look at errno when the read failed: it keeps its last value after a read that
+               // succeeds or hits the end, so checking it then can loop forever once clangd exits
                if(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR){
                     usleep(1000);
                     continue;
@@ -404,62 +415,34 @@ static void* handle_output_fn(void* user_data)
 
           block[bytes_read] = 0;
 
-          // Attempt to parse the messages before we sanitize and print them.
+          // Attempt to parse the messages before we print them.
           _parse_response_block(&parse, block, bytes_read);
           if(_parse_response_complete(&parse)){
                CeJsonObj_t* obj = malloc(sizeof(*obj));
                memset(obj, 0, sizeof(*obj));
                if(ce_json_parse(parse.message_body, obj, false)){
-                    // DEBUG
-                    // char* buffer = malloc(MAX_PRINT_SIZE + 1);
-                    // ce_json_obj_to_string(obj, buffer, MAX_PRINT_SIZE, 1);
-                    // printf("%s\n", buffer);
-                    // free(buffer);
                     if(!_push_response(data->response_queue, obj)){
                          ce_json_obj_free(obj);
                          free(obj);
                     }
                }else{
-                    printf("Failed to parse json obj\n");
+                    ce_log("clangd: failed to parse json response\n");
+                    ce_json_obj_free(obj);
+                    free(obj);
                }
                _parse_response_free(&parse);
           }
 
-          // sanitize block for non-printable characters
-          for(int i = 0; i < bytes_read; i++){
-              if(block[i] < 32 && block[i] != '\n') block[i] = '?';
-          }
-          // Insert into the clangd buffer.
-          CePoint_t end = ce_buffer_advance_point(data->buffer,
-                                                  ce_buffer_end_point(data->buffer), 1);
-          data->buffer->status = CE_BUFFER_STATUS_NONE;
-          ce_buffer_insert_string(data->buffer, block, end);
-          data->buffer->status = CE_BUFFER_STATUS_READONLY;
-
-#if defined(DISPLAY_TERMINAL)
-          int64_t bell_bytes_read = 0;
-          do{
-               bell_bytes_read = write(g_shell_command_ready_fds[1], "1", 2);
-          }while(bell_bytes_read == -1 && errno == EINTR);
-#endif
+          // the main thread moves this into the clangd buffer
+          ce_output_queue_push_output(data->output, block, bytes_read);
+          ce_app_wake_main_thread();
      }
 
-     int status = ce_subprocess_close(data->proc);
-
-#if defined(PLATFORM_WINDOWS)
-    (void)(status);
-#else
-     // TODO: Could compress this with ce_app.c's version.
-     if(WIFEXITED(status)){
-          snprintf(block, READ_BLOCK_SIZE, "\npid %d exited with code %d", data->proc->pid, WEXITSTATUS(status));
-     }else if(WIFSIGNALED(status)){
-          snprintf(block, READ_BLOCK_SIZE, "\npid %d killed by signal %d", data->proc->pid, WTERMSIG(status));
-     }else if(WIFSTOPPED(status)){
-          snprintf(block, READ_BLOCK_SIZE, "\npid %d stopped by signal %d", data->proc->pid, WSTOPSIG(status));
-     }else{
-          snprintf(block, READ_BLOCK_SIZE, "\npid %d stopped with unexpected status %d", data->proc->pid, status);
-     }
-#endif
+     // ce_clangd_free() closes the subprocess once this thread has ended, so the main thread never
+     // writes requests to a pipe this thread has closed
+     ce_output_queue_push_message(data->output, "\nclangd output ended\n");
+     ce_output_queue_finish(data->output);
+     ce_app_wake_main_thread();
 
      free(data);
      return 0;
@@ -505,10 +488,11 @@ bool ce_clangd_init(const char* executable_path,
           return false;
      }
 
-     HandleOutputData_t* thread_data = malloc(sizeof(*thread_data));
-     thread_data->buffer = clangd->buffer;
-     thread_data->proc = &clangd->proc;
-     thread_data->response_queue = &clangd->response_queue;
+     // everything the output thread shares has to exist before the thread starts
+     if(!ce_output_queue_init(&clangd->output)){
+          ce_log("Failed to create clangd output queue\n");
+          return false;
+     }
 
 #if defined(PLATFORM_WINDOWS)
      clangd->response_queue.mutex = CreateMutex(NULL, false, NULL);
@@ -516,27 +500,36 @@ bool ce_clangd_init(const char* executable_path,
           ce_log("Failed to create clangd mutex\n");
           return false;
      }
+#else
+     int rc = pthread_mutex_init(&clangd->response_queue.mutex, NULL);
+     if(rc != 0){
+          ce_log("pthread_mutex_init() failed: %s\n", strerror(rc));
+          return false;
+     }
+#endif
 
+     HandleOutputData_t* thread_data = malloc(sizeof(*thread_data));
+     thread_data->output = &clangd->output;
+     thread_data->proc = &clangd->proc;
+     thread_data->response_queue = &clangd->response_queue;
+
+#if defined(PLATFORM_WINDOWS)
      clangd->thread_handle = CreateThread(NULL,
                                           0,
                                           handle_output_fn,
                                           thread_data,
                                           0,
                                           &clangd->thread_id);
-     if(clangd->thread_handle == INVALID_HANDLE_VALUE){
+     if(clangd->thread_handle == NULL){
           ce_log("failed to create thread to run command\n");
+          free(thread_data);
           return false;
      }
 #else
-     int rc = pthread_create(&clangd->thread, NULL, handle_output_fn, thread_data);
+     rc = pthread_create(&clangd->thread, NULL, handle_output_fn, thread_data);
      if(rc != 0){
-          ce_log("pthread_create() failed: '%s'\n", strerror(errno));
-          return false;
-     }
-
-     rc = pthread_mutex_init(&clangd->response_queue.mutex, NULL);
-     if(rc != 0){
-          ce_log("pthread_mutex_init() failed: %s\n", strerror(rc));
+          ce_log("pthread_create() failed: '%s'\n", strerror(rc));
+          free(thread_data);
           return false;
      }
 #endif
@@ -754,7 +747,22 @@ bool ce_clangd_request_find_references(CeClangD_t* clangd, CeBuffer_t* buffer, C
 }
 
 bool ce_clangd_outstanding_responses(CeClangD_t* clangd){
-     return (clangd->response_queue.size > 0);
+     if(clangd->buffer == NULL){
+          return false;
+     }
+     CeClangDResponseQueue_t* queue = &clangd->response_queue;
+#if defined(PLATFORM_WINDOWS)
+     if(WaitForSingleObject(queue->mutex, INFINITE) != WAIT_OBJECT_0){
+          return false;
+     }
+     bool outstanding = (queue->size > 0);
+     ReleaseMutex(queue->mutex);
+#else
+     pthread_mutex_lock(&queue->mutex);
+     bool outstanding = (queue->size > 0);
+     pthread_mutex_unlock(&queue->mutex);
+#endif
+     return outstanding;
 }
 
 CeClangDResponse_t ce_clangd_pop_response(CeClangD_t* clangd){
@@ -776,20 +784,30 @@ void ce_clangd_free(CeClangD_t* clangd){
      if(clangd->buffer == NULL){
           return;
      }
+     // A language server exits when its stdin closes. Ask nicely, then make sure: the output thread
+     // only ends once clangd's stdout closes, and waiting on it must not hang ce's exit.
+     ce_subprocess_close_stdin(&clangd->proc);
 #if defined(PLATFORM_WINDOWS)
-     ce_subprocess_kill(&clangd->proc, 0);
+     if(WaitForSingleObject(clangd->thread_handle, CLANGD_EXIT_WAIT_MS) == WAIT_TIMEOUT){
+          ce_subprocess_kill(&clangd->proc, 0);
+     }
+     WaitForSingleObject(clangd->thread_handle, INFINITE);
      CloseHandle(clangd->thread_handle);
-#else
-     ce_subprocess_kill(&clangd->proc, SIGINT);
-#endif
-
-#if defined(PLATFORM_WINDOWS)
-     CloseHandle(clangd->thread_handle);
+     ce_subprocess_close(&clangd->proc);
      CloseHandle(clangd->response_queue.mutex);
 #else
+     ce_subprocess_kill(&clangd->proc, SIGTERM);
+     for(int i = 0; i < CLANGD_EXIT_WAIT_MS && !ce_output_queue_is_finished(&clangd->output); i++){
+          usleep(1000);
+     }
+     if(!ce_output_queue_is_finished(&clangd->output)){
+          ce_subprocess_kill(&clangd->proc, SIGKILL);
+     }
      pthread_join(clangd->thread, NULL);
+     ce_subprocess_close(&clangd->proc);
      pthread_mutex_destroy(&clangd->response_queue.mutex);
 #endif
+     ce_output_queue_free(&clangd->output);
 
      memset(clangd, 0, sizeof(*clangd));
 }

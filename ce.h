@@ -234,7 +234,10 @@ typedef struct{
 }CeListDirResult_t;
 
 bool ce_log_init(const char* filename);
+// safe to call from any thread: the text reaches g_ce_log_buffer when the main thread calls ce_log_flush()
 void ce_log(const char* fmt, ...);
+// main thread only: move logged text into g_ce_log_buffer
+void ce_log_flush(void);
 // lol we should have a ce_log_free() but honestly, whatever
 
 bool ce_buffer_alloc(CeBuffer_t* buffer, int64_t line_count, const char* name);
@@ -262,6 +265,8 @@ char* ce_buffer_dupe_string(CeBuffer_t* buffer, CePoint_t point, int64_t length)
 char* ce_buffer_dupe(CeBuffer_t* buffer);
 
 bool ce_buffer_insert_string(CeBuffer_t* buffer, const char* string, CePoint_t point);
+// append to the very end of a buffer that shows program output, leaving it read only
+bool ce_buffer_append_output(CeBuffer_t* buffer, const char* string);
 bool ce_buffer_insert_rune(CeBuffer_t* buffer, CeRune_t rune, CePoint_t point); // TODO: unittest
 bool ce_buffer_remove_string(CeBuffer_t* buffer, CePoint_t point, int64_t length);
 bool ce_buffer_remove_lines(CeBuffer_t* buffer, int64_t line_start, int64_t lines_to_remove); // TODO: remove from view?

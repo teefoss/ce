@@ -167,6 +167,10 @@ static pid_t bidirectional_popen(const char* cmd, CeProcCommFlag_t comms, int* i
      if(pid < 0) return 0;
 
      if(pid == 0){
+          // ce ignores SIGPIPE, and an ignored signal stays ignored across exec: give the command the
+          // default, so e.g. 'yes | head' ends quietly instead of printing broken pipe errors
+          signal(SIGPIPE, SIG_DFL);
+
           close(input_fds[1]);
           close(output_fds[0]);
 
@@ -297,7 +301,7 @@ int64_t ce_subprocess_read_stdout(CeSubprocess_t* subprocess, char* buffer, int6
      int bytes_read = read(subprocess->stdout_fd, buffer, size);
      if(bytes_read < 0){
           if(errno != EINTR && errno != EAGAIN){
-              ce_log("read() failed on subprocess pid %d stdin %s\n", strerror(errno));
+              ce_log("read() failed on subprocess pid %d stdout: %s\n", subprocess->pid, strerror(errno));
           }
           return bytes_read;
      }

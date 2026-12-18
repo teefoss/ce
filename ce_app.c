@@ -30,8 +30,7 @@
     #include <SDL2/SDL_clipboard.h>
 #endif
 
-int g_shell_command_ready_fds[2];
-bool g_shell_command_should_die = false;
+int g_shell_command_ready_fds[2] = {-1, -1};
 
 bool ce_buffer_node_insert(CeBufferNode_t** head, CeBuffer_t* buffer){
      CeBufferNode_t* node = malloc(sizeof(*node));
@@ -2036,258 +2035,114 @@ bool edit_yank_input_complete_func(CeApp_t* app, CeBuffer_t* input_buffer){
      return true;
 }
 
+// Everything the shell command thread uses. The thread owns it and frees it when it ends. The
+// thread never touches the app or a buffer: its output goes through the queue, and the main
+// thread moves it into the shell command buffer.
 typedef struct{
-     CeBuffer_t* buffer;
      char* command;
-     volatile bool* volatile should_scroll;
+     CeOutputQueue_t* output;
 }ShellCommandData_t;
 
-typedef struct{
-     ShellCommandData_t* shell_command_data;
-     CeSubprocess_t* subprocess;
-}RunShellCommandCleanup_t;
+static void _shell_command_data_free(ShellCommandData_t* data){
+     free(data->command);
+     free(data);
+}
 
-void run_shell_command_cleanup(void* data){
-     RunShellCommandCleanup_t* cleanup = (RunShellCommandCleanup_t*)(data);
-
-     *cleanup->shell_command_data->should_scroll = false;
-
-     if(cleanup->shell_command_data){
-          free(cleanup->shell_command_data->command);
-          free(cleanup->shell_command_data);
-     }
-
-     if(cleanup->subprocess){
-          // kill the subprocess and wait for it to be cleaned up
-#if !defined(PLATFORM_WINDOWS)
-          ce_subprocess_kill(cleanup->subprocess, SIGKILL);
-          ce_subprocess_close(cleanup->subprocess);
-#endif
-     }
+// push a message, mark the output finished and let the main thread know
+static void _shell_command_finish(ShellCommandData_t* data, const char* message){
+     ce_output_queue_push_message(data->output, message);
+     ce_output_queue_finish(data->output);
+     ce_app_wake_main_thread();
 }
 
 #if defined(PLATFORM_WINDOWS)
 DWORD WINAPI run_shell_command_output_to_buffer(void* data){
      ShellCommandData_t* shell_command_data = (ShellCommandData_t*)(data);
+     CeOutputQueue_t* output = shell_command_data->output;
+     char bytes[BUFSIZ];
 
      CeSubprocess_t subprocess;
      bool use_shell = false;
      if(!ce_subprocess_open(&subprocess, shell_command_data->command, CE_PROC_COMM_STDOUT, use_shell)){
-          ce_log("failed to run shell command '%s': '%s'", shell_command_data->command, strerror(errno));
-          return -1;
+          snprintf(bytes, BUFSIZ, "failed to run shell command '%s': '%s'", shell_command_data->command, strerror(errno));
+          ce_log("%s\n", bytes);
+          _shell_command_finish(shell_command_data, bytes);
+          _shell_command_data_free(shell_command_data);
+          return 1;
      }
-     *shell_command_data->should_scroll = true;
 
-     RunShellCommandCleanup_t cleanup = {shell_command_data, &subprocess};
-
-     char bytes[BUFSIZ];
      snprintf(bytes, BUFSIZ, "pid %d started: '%s'\n\n", subprocess.process.dwProcessId, shell_command_data->command);
-     ce_buffer_insert_string(shell_command_data->buffer,
-                             bytes,
-                             ce_buffer_end_point(shell_command_data->buffer));
-     DWORD bytes_read = 0;
+     ce_output_queue_push_message(output, bytes);
+     ce_app_wake_main_thread();
 
-     while(!g_shell_command_should_die){
-          int64_t bytes_read = ce_subprocess_read_stdout(&subprocess, bytes, BUFSIZ - 1);
-          if(bytes_read <= 0){
-              break;
-          }else{
-               // Sanitize bytes for non-printable characters.
-               for(DWORD i = 0; i < bytes_read; i++){
-                   if((bytes[i] < 32 || bytes[i] > 126) && bytes[i] != '\n' && bytes[i] != '\r') bytes[i] = '?';
-               }
+     // TODO: the read blocks, so a cancel only takes effect once the command prints something or exits
+     while(!ce_output_queue_cancelled(output)){
+          int64_t bytes_read = ce_subprocess_read_stdout(&subprocess, bytes, BUFSIZ);
+          if(bytes_read <= 0) break;
 
-               // Replace windows "\r\n" with just "\n\0" and write the line to the buffer.
-               DWORD current_line_start = 0;
-               for(DWORD i = 0; i < bytes_read; i++){
-                   if (bytes[i] == '\r' &&
-                       (i + 1) < bytes_read &&
-                       bytes[i+1] == CE_NEWLINE) {
-                       bytes[i] = CE_NEWLINE;
-                       bytes[i+1] = 0;
-                       CePoint_t end = ce_buffer_advance_point(shell_command_data->buffer, ce_buffer_end_point(shell_command_data->buffer), 1);
-                       ce_buffer_insert_string(shell_command_data->buffer,
-                                               bytes + current_line_start,
-                                               end);
-                       current_line_start = i + 2;
-                   }
-               }
-               // Write any leftover bytes
-               if(current_line_start < bytes_read){
-                   bytes[bytes_read] = 0;
-                   CePoint_t end = ce_buffer_advance_point(shell_command_data->buffer, ce_buffer_end_point(shell_command_data->buffer), 1);
-                   ce_buffer_insert_string(shell_command_data->buffer,
-                                           bytes + current_line_start,
-                                           end);
-               }
+          // windows ends lines with "\r\n", keep just the "\n"
+          int64_t kept_len = 0;
+          for(int64_t i = 0; i < bytes_read; i++){
+               if(bytes[i] != '\r') bytes[kept_len++] = bytes[i];
           }
+
+          ce_output_queue_push_output(output, bytes, kept_len);
+          ce_app_wake_main_thread();
      }
+
      if(subprocess.process.hProcess != INVALID_HANDLE_VALUE &&
         WaitForSingleObject(subprocess.process.hProcess, 0) == WAIT_TIMEOUT){
           ce_subprocess_kill(&subprocess, 0);
      }
 
      int exit_code = ce_subprocess_close(&subprocess);
-     snprintf(bytes, BUFSIZ, "pid %d exitted with code %d", subprocess.process.dwProcessId, exit_code);
-     CePoint_t end = ce_buffer_advance_point(shell_command_data->buffer, ce_buffer_end_point(shell_command_data->buffer), 1);
-     ce_buffer_insert_string(shell_command_data->buffer, bytes, end);
-     shell_command_data->buffer->status = CE_BUFFER_STATUS_READONLY;
-     run_shell_command_cleanup(&cleanup);
+     snprintf(bytes, BUFSIZ, "\npid %d exited with code %d", subprocess.process.dwProcessId, exit_code);
+     _shell_command_finish(shell_command_data, bytes);
+     _shell_command_data_free(shell_command_data);
      return 0;
 }
 #else
-// Make shell command output safe to insert into a buffer, which must only hold valid utf8.
-// Valid utf8 is kept, and control characters other than newline become '?'. A byte that isn't
-// part of valid utf8 is read as latin-1 ("extended ascii") if it is a printable latin-1
-// character (0xA0-0xFF), otherwise it becomes '?'. An incomplete utf8 character at the end of
-// the input is left unused, so the next read can complete it, unless at_end is set.
-// out needs room for (in_len * 2) + 1 bytes, since a latin-1 byte takes 2 bytes as utf8.
-// Returns how many bytes of in were used.
-static int64_t sanitize_shell_output(const unsigned char* in, int64_t in_len, bool at_end,
-                                     char* out, int64_t* out_len){
-     int64_t i = 0;
-     int64_t o = 0;
-     while(i < in_len){
-          unsigned char c = in[i];
-          if(c < 0x80){
-               out[o++] = (c < 32 && c != '\n') ? '?' : (char)(c);
-               i++;
-               continue;
-          }
-
-          // how long a utf8 sequence does this lead byte start, and what range must its second byte
-          // be in to rule out overlong encodings, utf16 surrogates and code points past U+10FFFF
-          int64_t sequence_len = 0;
-          unsigned char second_min = 0x80;
-          unsigned char second_max = 0xBF;
-          if(c >= 0xC2 && c <= 0xDF){
-               sequence_len = 2;
-          }else if(c >= 0xE0 && c <= 0xEF){
-               sequence_len = 3;
-               if(c == 0xE0) second_min = 0xA0;
-               if(c == 0xED) second_max = 0x9F;
-          }else if(c >= 0xF0 && c <= 0xF4){
-               sequence_len = 4;
-               if(c == 0xF0) second_min = 0x90;
-               if(c == 0xF4) second_max = 0x8F;
-          }
-
-          // count how many bytes of the sequence are present and valid
-          int64_t valid_len = 0;
-          if(sequence_len){
-               valid_len = 1;
-               while(valid_len < sequence_len && i + valid_len < in_len){
-                    unsigned char b = in[i + valid_len];
-                    unsigned char min = (valid_len == 1) ? second_min : 0x80;
-                    unsigned char max = (valid_len == 1) ? second_max : 0xBF;
-                    if(b < min || b > max) break;
-                    valid_len++;
-               }
-          }
-
-          if(sequence_len && valid_len == sequence_len){
-               memcpy(out + o, in + i, sequence_len);
-               o += sequence_len;
-               i += sequence_len;
-          }else if(sequence_len && i + valid_len == in_len && !at_end){
-               break; // the rest of this character hasn't been read yet
-          }else if(c >= 0xA0){
-               // latin-1 0xA0-0xFF is U+00A0-U+00FF, which is 2 bytes of utf8
-               out[o++] = (char)(0xC0 | (c >> 6));
-               out[o++] = (char)(0x80 | (c & 0x3F));
-               i++;
-          }else{
-               out[o++] = '?';
-               i++;
-          }
-     }
-
-     out[o] = 0;
-     *out_len = o;
-     return i;
-}
-
 static void* run_shell_command_and_output_to_buffer(void* data){
      ShellCommandData_t* shell_command_data = (ShellCommandData_t*)(data);
+     CeOutputQueue_t* output = shell_command_data->output;
+     char bytes[BUFSIZ];
 
      CeSubprocess_t subprocess;
      bool use_shell = true;
      if(!ce_subprocess_open(&subprocess, shell_command_data->command, CE_PROC_COMM_STDOUT, use_shell)){
-          ce_log("failed to run shell command '%s': '%s'", shell_command_data->command, strerror(errno));
-          pthread_exit(NULL);
+          snprintf(bytes, BUFSIZ, "failed to run shell command '%s': '%s'", shell_command_data->command, strerror(errno));
+          ce_log("%s\n", bytes);
+          _shell_command_finish(shell_command_data, bytes);
+          _shell_command_data_free(shell_command_data);
+          return NULL;
      }
 
-     *shell_command_data->should_scroll = true;
-
-     RunShellCommandCleanup_t cleanup = {shell_command_data, &subprocess};
-     int rc = 0;
-
-     char bytes[BUFSIZ];
      snprintf(bytes, BUFSIZ, "pid %d started: '%s'\n\n", subprocess.pid, shell_command_data->command);
-     ce_buffer_insert_string(shell_command_data->buffer, bytes, ce_buffer_end_point(shell_command_data->buffer));
-
-     // raw output, and the same output made safe for the buffer. Each raw byte becomes at most 2
-     // bytes of utf8, plus the terminator.
-     unsigned char raw[BUFSIZ];
-     int64_t raw_len = 0;
-     char clean[(BUFSIZ * 2) + 1];
+     ce_output_queue_push_message(output, bytes);
+     ce_app_wake_main_thread();
 
      int stdout_fd = fileno(subprocess.stdout_file);
      int flags = fcntl(stdout_fd, F_GETFL, 0);
      fcntl(stdout_fd, F_SETFL, flags | O_NONBLOCK);
 
      while(true){
-          if(g_shell_command_should_die){
-               run_shell_command_cleanup(&cleanup);
+          if(ce_output_queue_cancelled(output)){
+               // the main thread is waiting for this thread to end, stop the command
+               ce_subprocess_kill(&subprocess, SIGKILL);
+               ce_subprocess_close(&subprocess);
+               _shell_command_data_free(shell_command_data);
                return NULL;
           }
 
-          // read after any incomplete utf8 character left over from the last read
-          int64_t bytes_read = ce_subprocess_read_stdout(&subprocess, (char*)(raw + raw_len), BUFSIZ - raw_len);
+          int64_t bytes_read = ce_subprocess_read_stdout(&subprocess, bytes, BUFSIZ);
           if(bytes_read > 0){
-               raw_len += bytes_read;
-               int64_t clean_len = 0;
-               int64_t used_len = sanitize_shell_output(raw, raw_len, false, clean, &clean_len);
-               memmove(raw, raw + used_len, raw_len - used_len);
-               raw_len -= used_len;
-               if(clean_len == 0) continue; // only part of a character so far
-
-               CePoint_t end = ce_buffer_advance_point(shell_command_data->buffer, ce_buffer_end_point(shell_command_data->buffer), 1);
-               ce_buffer_insert_string(shell_command_data->buffer, clean, end);
-#if defined(DISPLAY_TERMINAL)
-               do{
-                    bytes_read = write(g_shell_command_ready_fds[1], "1", 2);
-               }while(bytes_read == -1 && errno == EINTR);
-#endif
-
-               if(bytes_read < 0){
-                    ce_log("%s() write() to terminal ready fd failed: %s", __FUNCTION__, strerror(errno));
-                    run_shell_command_cleanup(&cleanup);
-                    return NULL;
-               }
-          }else if(bytes_read < 0){
-               if(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR){
-                    usleep(1000);
-               }else{
-                    break;
-               }
+               ce_output_queue_push_output(output, bytes, bytes_read);
+               ce_app_wake_main_thread();
+          }else if(bytes_read < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)){
+               usleep(1000);
           }else{
-               break;
+               break; // end of output, or a read error, which ce_subprocess_read_stdout() logs
           }
-     }
-
-     // the output ended partway through a utf8 character, show what's left
-     if(raw_len > 0){
-          int64_t clean_len = 0;
-          sanitize_shell_output(raw, raw_len, true, clean, &clean_len);
-          CePoint_t end = ce_buffer_advance_point(shell_command_data->buffer, ce_buffer_end_point(shell_command_data->buffer), 1);
-          ce_buffer_insert_string(shell_command_data->buffer, clean, end);
-     }
-
-     if(ferror(subprocess.stdout_file)){
-          ce_log("shell command: fgets() from pid %d failed\n", subprocess.pid);
-          run_shell_command_cleanup(&cleanup);
-          return NULL;
      }
 
      int status = ce_subprocess_close(&subprocess);
@@ -2302,45 +2157,69 @@ static void* run_shell_command_and_output_to_buffer(void* data){
           snprintf(bytes, BUFSIZ, "\npid %d stopped with unexpected status %d", subprocess.pid, status);
      }
 
-     CePoint_t end = ce_buffer_advance_point(shell_command_data->buffer, ce_buffer_end_point(shell_command_data->buffer), 1);
-     ce_buffer_insert_string(shell_command_data->buffer, bytes, end);
-     shell_command_data->buffer->status = CE_BUFFER_STATUS_READONLY;
-#if defined(DISPLAY_TERMINAL)
-     do{
-          rc = write(g_shell_command_ready_fds[1], "1", 2);
-     }while(rc == -1 && errno == EINTR);
-#endif
-
-     if(rc < 0){
-          ce_log("%s() write() to terminal ready fd failed: %s", __FUNCTION__, strerror(errno));
-          run_shell_command_cleanup(&cleanup);
-          return NULL;
-     }
-
-     run_shell_command_cleanup(&cleanup);
+     _shell_command_finish(shell_command_data, bytes);
+     _shell_command_data_free(shell_command_data);
      return NULL;
 }
 #endif
 
-bool ce_app_run_shell_command(CeApp_t* app, const char* command, CeLayout_t* tab_layout, CeView_t* view, bool relative){
-#if defined(PLATFORM_WINDOWS)
-     if(app->shell_command_thread != INVALID_HANDLE_VALUE){
-          g_shell_command_should_die = true;
-          WaitForSingleObject(app->shell_command_thread,
-                              INFINITE);
-          CloseHandle(app->shell_command_thread);
-          app->shell_command_thread = INVALID_HANDLE_VALUE;
-          g_shell_command_should_die = false;
-     }
-#else
-     if(app->shell_command_thread){
-          g_shell_command_should_die = true;
-          pthread_join(app->shell_command_thread, NULL);
-          g_shell_command_should_die = false;
-     }
+void ce_app_wake_main_thread(void){
+#if defined(DISPLAY_TERMINAL) && !defined(PLATFORM_WINDOWS)
+     if(g_shell_command_ready_fds[1] < 0) return;
+     ssize_t rc = 0;
+     do{
+          rc = write(g_shell_command_ready_fds[1], "1", 1);
+     }while(rc == -1 && errno == EINTR);
+     // the write end is non-blocking: if the pipe is full, a wake up is already waiting
 #endif
+}
+
+void ce_app_stop_shell_command(CeApp_t* app){
+     if(!app->shell_command_thread_running) return;
+
+     ce_output_queue_cancel(&app->shell_command_output);
+#if defined(PLATFORM_WINDOWS)
+     WaitForSingleObject(app->shell_command_thread, INFINITE);
+     CloseHandle(app->shell_command_thread);
+     app->shell_command_thread = INVALID_HANDLE_VALUE;
+#else
+     pthread_join(app->shell_command_thread, NULL);
+#endif
+     app->shell_command_thread_running = false;
+}
+
+void ce_app_take_thread_output(CeApp_t* app){
+     ce_log_flush();
+
+     bool finished = false;
+     char* text = ce_output_queue_take(&app->shell_command_output, &finished);
+     if(text){
+          ce_buffer_append_output(app->shell_command_buffer, text);
+          free(text);
+     }
+
+     if(finished && app->shell_command_thread_running){
+          // the thread has pushed everything and is ending, this just waits for it
+          ce_app_stop_shell_command(app);
+          app->shell_command_finished = true;
+     }
+
+     if(app->clangd.buffer){
+          text = ce_output_queue_take(&app->clangd.output, NULL);
+          if(text){
+               ce_buffer_append_output(app->clangd.buffer, text);
+               free(text);
+          }
+     }
+}
+
+bool ce_app_run_shell_command(CeApp_t* app, const char* command, CeLayout_t* tab_layout, CeView_t* view, bool relative){
+     ce_app_stop_shell_command(app);
+     ce_output_queue_reset(&app->shell_command_output);
+     app->shell_command_finished = false;
 
      ce_buffer_empty(app->shell_command_buffer);
+     app->shell_command_buffer->status = CE_BUFFER_STATUS_READONLY;
 
      CeAppBufferData_t* buffer_data = app->shell_command_buffer->app_data;
      buffer_data->last_goto_destination = 0;
@@ -2356,9 +2235,9 @@ bool ce_app_run_shell_command(CeApp_t* app, const char* command, CeLayout_t* tab
      }
 
      ShellCommandData_t* shell_command_data = malloc(sizeof(*shell_command_data));
-     shell_command_data->buffer = app->shell_command_buffer;
      shell_command_data->command = ce_strndup(updated_command, BUFSIZ);
-     shell_command_data->should_scroll = &app->shell_command_buffer_should_scroll;
+     shell_command_data->output = &app->shell_command_output;
+     app->shell_command_buffer_should_scroll = true;
 
 #if defined(PLATFORM_WINDOWS)
      app->shell_command_thread = CreateThread(NULL,
@@ -2369,15 +2248,19 @@ bool ce_app_run_shell_command(CeApp_t* app, const char* command, CeLayout_t* tab
                                               &app->shell_command_thread_id);
      if(app->shell_command_thread == NULL){
           ce_log("failed to create thread to run command\n");
+          app->shell_command_thread = INVALID_HANDLE_VALUE;
+          _shell_command_data_free(shell_command_data);
           return false;
      }
 #else
      int rc = pthread_create(&app->shell_command_thread, NULL, run_shell_command_and_output_to_buffer, shell_command_data);
      if(rc != 0){
-          ce_log("pthread_create() failed: '%s'\n", strerror(errno));
+          ce_log("pthread_create() failed: '%s'\n", strerror(rc));
+          _shell_command_data_free(shell_command_data);
           return false;
      }
 #endif
+     app->shell_command_thread_running = true;
      ce_app_open_popup_view(app, app->shell_command_buffer);
      return true;
 }
